@@ -10,13 +10,14 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   process-token-override:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - name: Checkout repository
@@ -36,142 +37,125 @@ jobs:
       - name: Get Issue Body
         id: issue-body
         uses: actions/github-script@v8
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
         with:
           script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const rawIssueNumber = (process.env.ISSUE_NUMBER || '').trim();
+            if (!/^[1-9]\d{0,9}$/.test(rawIssueNumber)) {
+              core.setFailed(`Invalid issue_number input: ${rawIssueNumber}`);
+              return;
+            }
+
+            const issueNumber = Number.parseInt(rawIssueNumber, 10);
             const { data } = await github.rest.issues.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: ${{ github.event.inputs.issue_number }}
+              issue_number: issueNumber,
             });
-            core.setOutput('body', data.body);
 
-      - name: Parse Issue Body
+            if (data.pull_request) {
+              core.setFailed(`#${issueNumber} is a pull request, not an issue.`);
+              return;
+            }
+
+            const bodyFile = path.join(process.env.RUNNER_TEMP, 'issue_body.md');
+            fs.writeFileSync(bodyFile, data.body || '', 'utf8');
+            core.setOutput('issue_number', String(issueNumber));
+
+      - name: Parse and Validate Issue Body
         id: parse
-        run: |
-          set -a
-          source <(bun run scripts/parse-issue-body.ts token --env << 'EOF'
-          ${{ steps.issue-body.outputs.body }}
-          EOF
-          )
-          set +a
-          
-          # 保存到文件供后续步骤使用（使用单引号避免 shell 展开）
-          {
-            echo "input_type='$input_type'"
-            echo "token_symbol='$token_symbol'"
-            echo "token_address='$token_address'"
-            echo "chain_names='$chain_names'"
-            echo "image='$image'"
-          } > parsed.env
-          
-          echo "input_type=$input_type"
-          echo "token_symbol=$token_symbol"
-          echo "chain_names=$chain_names"
-
-      - name: Validate Required Fields
-        run: |
-          source parsed.env
-          # Validate input type
-          if [ "$input_type" = "Token Symbol" ]; then
-            if [ -z "$token_symbol" ]; then
-              echo "Error: Symbol is required when using Token Symbol input type"
-              exit 1
-            fi
-          else
-            if [ -z "$token_address" ]; then
-              echo "Error: Address is required when using Token Address input type"
-              exit 1
-            fi
-          fi
-
-          # Validate chains
-          if [ -z "$chain_names" ]; then
-            echo "Error: Chain name(s) is required"
-            exit 1
-          fi
-
-          echo "input_type=$input_type" >> $GITHUB_ENV
-          echo "symbol=$token_symbol" >> $GITHUB_ENV
-          echo "address=$token_address" >> $GITHUB_ENV
-          echo "chains=$chain_names" >> $GITHUB_ENV
+        run: bun run scripts/parse-issue-body.ts token --input "$RUNNER_TEMP/issue_body.md" --github-output "$GITHUB_OUTPUT"
 
       - name: Download Image from URL
+        env:
+          IMAGE_URL: ${{ steps.parse.outputs.image }}
         run: |
-          source parsed.env
-          if [ -n "$image" ]; then
-            echo "image=$image" >> $GITHUB_ENV
-            curl -L -o temp_logo.png "$image"
+          if [ -n "$IMAGE_URL" ]; then
+            bun run scripts/download-image.ts
           else
             echo "Warning: No image provided"
           fi
 
       - name: Verify Downloaded Logo
         run: |
-          if [ -f "temp_logo.png" ]; then
+          if [ -s "temp_logo.png" ]; then
             echo "Logo downloaded successfully"
           else
             echo "Warning: No logo downloaded"
           fi
 
       - name: Process Logo
-        run: |
-          source parsed.env
-          INPUT_TYPE="$input_type" SYMBOL="$token_symbol" ADDRESS="$token_address" CHAINS="$chain_names" ISSUE_NUMBER="${{ github.event.inputs.issue_number }}" bun run scripts/process-token-override.ts
+        env:
+          INPUT_TYPE: ${{ steps.parse.outputs.input_type }}
+          SYMBOL: ${{ steps.parse.outputs.token_symbol }}
+          ADDRESS: ${{ steps.parse.outputs.token_address }}
+          CHAINS: ${{ steps.parse.outputs.chain_names }}
+          ISSUE_NUMBER: ${{ steps.issue-body.outputs.issue_number }}
+        run: bun run scripts/process-token-override.ts
 
       - name: Setup Git User
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Commit Changes and Create PR
+      - name: Commit Changes and Push Branch
+        env:
+          ISSUE_NUMBER: ${{ steps.issue-body.outputs.issue_number }}
         run: |
-          source parsed.env
           git add overrides/
           if [ -n "$(git status --porcelain)" ]; then
-            git commit -m "feat: Add token logo override
-
-            Created from Issue #${{ github.event.inputs.issue_number }}"
+            git commit -m "feat: Add token logo override" -m "Created from Issue #${ISSUE_NUMBER}"
+            git push origin "HEAD:refs/heads/token-override/issue-${ISSUE_NUMBER}"
           fi
-
-          git push origin HEAD:token-override/issue-${{ github.event.inputs.issue_number }}
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v8
         with:
-          title: "feat: Add token logo override from Issue #${{ github.event.inputs.issue_number }}"
+          title: "feat: Add token logo override from Issue #${{ steps.issue-body.outputs.issue_number }}"
           body: |
             ## Token Logo Override
 
-            - **Input Type**: ${{ env.input_type }}
-            - **Symbol**: ${{ env.symbol || 'N/A' }}
-            - **Address**: ${{ env.address || 'N/A' }}
-            - **Chains**: ${{ env.chains }}
-            - **Image**: ${{ env.image || 'N/A' }}
+            - **Input Type**: ${{ steps.parse.outputs.input_type }}
+            - **Symbol**: ${{ steps.parse.outputs.token_symbol || 'N/A' }}
+            - **Address**: ${{ steps.parse.outputs.token_address || 'N/A' }}
+            - **Chains**: ${{ steps.parse.outputs.chain_names }}
+            - **Image**: ${{ steps.parse.outputs.image || 'N/A' }}
 
-            Created from Issue #${{ github.event.inputs.issue_number }}
+            Created from Issue #${{ steps.issue-body.outputs.issue_number }}
 
             ---
 
             _This PR was automatically generated by the override workflow._
           labels: "token-override, automated-pr"
-          branch: "token-override/issue-${{ github.event.inputs.issue_number }}"
+          branch: "token-override/issue-${{ steps.issue-body.outputs.issue_number }}"
           delete-branch: true
 
       - name: Comment on Issue
         if: steps.cpr.outputs.pull-request-number != ''
         uses: actions/github-script@v8
+        env:
+          ISSUE_NUMBER: ${{ steps.issue-body.outputs.issue_number }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
         with:
           script: |
-            github.rest.issues.createComment({
-              issue_number: ${{ github.event.inputs.issue_number }},
+            const issueNumber = Number.parseInt(process.env.ISSUE_NUMBER || '', 10);
+            const prNumber = (process.env.PR_NUMBER || '').trim();
+            if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0 || !/^\d+$/.test(prNumber)) {
+              return;
+            }
+            await github.rest.issues.createComment({
+              issue_number: issueNumber,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: '✅ Token logo override has been processed! A pull request has been created: ' +
-                    'https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/pull/' +
-                    '${{ steps.cpr.outputs.pull-request-number }}'
-            })
+              body:
+                '✅ Token logo override has been processed! A pull request has been created: ' +
+                `https://github.com/${context.repo.owner}/${context.repo.repo}/pull/${prNumber}`,
+            });
 
       - name: Clean up temp file
         if: always()
         run: |
-          rm -f temp_logo.png parsed.env
+          rm -f temp_logo.png parsed.env "$RUNNER_TEMP/issue_body.md"
