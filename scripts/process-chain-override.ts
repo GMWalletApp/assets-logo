@@ -1,67 +1,113 @@
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdirSync, copyFileSync, rmSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
-import { computeFileHash } from './utils/hash.js';
+import { existsSync, mkdirSync, copyFileSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { computeFileHash, validateHash } from './utils/hash.js';
+import {
+  appendGithubOutput,
+  assertNotSymlinkIfExists,
+  assertRealpathContained,
+  resolveSafeSubpath,
+  validateChainName,
+  validateImageFile,
+  validateIssueNumber,
+} from './utils/validation.js';
 import type { OverrideManifest } from './types/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const OVERRIDES_DIR = join(__dirname, '../overrides');
-const OVERRIDE_JSON_PATH = join(OVERRIDES_DIR, 'override.json');
-const TEMP_LOGO = join(__dirname, '../temp_logo.png');
+const DEFAULT_OVERRIDES_DIR = join(__dirname, '../overrides');
+const DEFAULT_OVERRIDE_JSON_PATH = join(DEFAULT_OVERRIDES_DIR, 'override.json');
+const DEFAULT_TEMP_LOGO = join(__dirname, '../temp_logo.png');
 
-interface ChainIssueForm {
+export interface ChainIssueForm {
   chain_name: string;
   description?: string;
   issue_number?: string;
 }
 
-interface ProcessResult {
+export interface ProcessResult {
   success: boolean;
   hash: string;
   message: string;
 }
 
-function loadOverrideManifest(): OverrideManifest {
-  if (!existsSync(OVERRIDE_JSON_PATH)) {
+export interface ChainProcessPaths {
+  overridesDir?: string;
+  overrideJsonPath?: string;
+  tempLogoPath?: string;
+}
+
+function resolvePaths(paths?: ChainProcessPaths) {
+  const overridesDir = paths?.overridesDir ?? DEFAULT_OVERRIDES_DIR;
+  return {
+    overridesDir,
+    overrideJsonPath: paths?.overrideJsonPath ?? join(overridesDir, 'override.json'),
+    tempLogoPath: paths?.tempLogoPath ?? DEFAULT_TEMP_LOGO,
+  };
+}
+
+function loadOverrideManifest(overrideJsonPath: string): OverrideManifest {
+  if (!existsSync(overrideJsonPath)) {
     return { common: {} };
   }
 
   try {
-    const content = readFileSync(OVERRIDE_JSON_PATH, 'utf-8');
+    const content = readFileSync(overrideJsonPath, 'utf-8');
     return JSON.parse(content) as OverrideManifest;
   } catch {
     return { common: {} };
   }
 }
 
-function saveOverrideManifest(manifest: OverrideManifest): void {
+function saveOverrideManifest(manifest: OverrideManifest, overrideJsonPath: string): void {
+  mkdirSync(dirname(overrideJsonPath), { recursive: true });
   const content = JSON.stringify(manifest, null, 2);
-  writeFileSync(OVERRIDE_JSON_PATH, content, 'utf-8');
+  writeFileSync(overrideJsonPath, content, 'utf-8');
 }
 
-async function saveLogoFile(hash: string, chainName: string): Promise<string> {
+export async function saveLogoFile(
+  hash: string,
+  chainName: string,
+  paths?: ChainProcessPaths
+): Promise<string> {
+  if (!validateHash(hash)) {
+    throw new Error(`Invalid logo hash "${hash}"`);
+  }
+
+  const normalizedChain = validateChainName(chainName);
+  const { overridesDir, tempLogoPath } = resolvePaths(paths);
+  const blockchainsDir = resolve(overridesDir, 'blockchains');
   const logoFile = `${hash}.png`;
-  const normalizedChain = chainName.toLowerCase().trim();
-  const destDir = join(OVERRIDES_DIR, 'blockchains', normalizedChain);
-  const destPath = join(destDir, logoFile);
+
+  const destDir = resolveSafeSubpath(blockchainsDir, normalizedChain);
+  const destPath = resolveSafeSubpath(blockchainsDir, normalizedChain, logoFile);
+
+  mkdirSync(blockchainsDir, { recursive: true });
+  assertNotSymlinkIfExists(blockchainsDir);
+  assertNotSymlinkIfExists(destDir);
 
   mkdirSync(destDir, { recursive: true });
+  assertRealpathContained(blockchainsDir, destDir);
 
-  copyFileSync(TEMP_LOGO, destPath);
+  assertNotSymlinkIfExists(destPath);
+  copyFileSync(tempLogoPath, destPath);
+  assertRealpathContained(blockchainsDir, destPath);
+
   return logoFile;
 }
 
 async function processChain(
   chainName: string,
-  logoFile: string
+  logoFile: string,
+  paths?: ChainProcessPaths
 ): Promise<ProcessResult> {
-  const manifest = loadOverrideManifest();
+  const { overrideJsonPath } = resolvePaths(paths);
+  const manifest = loadOverrideManifest(overrideJsonPath);
 
   if (!manifest.blockchains) {
     manifest.blockchains = {};
   }
 
-  const normalizedChain = chainName.toLowerCase().trim();
+  const normalizedChain = validateChainName(chainName);
   if (!manifest.blockchains[normalizedChain]) {
     manifest.blockchains[normalizedChain] = {};
   }
@@ -69,17 +115,22 @@ async function processChain(
 
   console.log(`Added blockchains.${normalizedChain}.logo override`);
 
-  saveOverrideManifest(manifest);
+  saveOverrideManifest(manifest, overrideJsonPath);
 
   return {
     success: true,
     hash: logoFile.replace('.png', ''),
-    message: `Chain logo override processed: ${logoFile} for ${chainName}`,
+    message: `Chain logo override processed: ${logoFile} for ${normalizedChain}`,
   };
 }
 
-async function processIssue(form: ChainIssueForm): Promise<ProcessResult> {
-  if (!existsSync(TEMP_LOGO)) {
+export async function processIssue(
+  form: ChainIssueForm,
+  paths?: ChainProcessPaths
+): Promise<ProcessResult> {
+  const resolved = resolvePaths(paths);
+
+  if (!existsSync(resolved.tempLogoPath)) {
     return {
       success: false,
       hash: '',
@@ -88,29 +139,27 @@ async function processIssue(form: ChainIssueForm): Promise<ProcessResult> {
   }
 
   try {
-    const hash = await computeFileHash(TEMP_LOGO);
-    const logoFile = `${hash}.png`;
-
-    console.log(`Processing chain logo override...`);
-    console.log(`Logo hash: ${hash}`);
-
-    if (!form.chain_name) {
-      return {
-        success: false,
-        hash: '',
-        message: 'Chain name is required',
-      };
+    const normalizedChain = validateChainName(form.chain_name);
+    if (form.issue_number) {
+      validateIssueNumber(form.issue_number);
     }
 
-    await saveLogoFile(hash, form.chain_name);
-    const result = await processChain(form.chain_name, logoFile);
+    validateImageFile(resolved.tempLogoPath);
 
-    if (existsSync(TEMP_LOGO)) {
-      rmSync(TEMP_LOGO);
+    const hash = await computeFileHash(resolved.tempLogoPath);
+    const logoFile = `${hash}.png`;
+
+    console.log('Processing chain logo override...');
+    console.log(`Logo hash: ${hash}`);
+
+    await saveLogoFile(hash, normalizedChain, resolved);
+    const result = await processChain(normalizedChain, logoFile, resolved);
+
+    if (existsSync(resolved.tempLogoPath)) {
+      rmSync(resolved.tempLogoPath);
     }
 
     return result;
-
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     return {
@@ -137,22 +186,33 @@ async function main() {
     console.log(`✅ ${result.message}`);
 
     if (process.env.GITHUB_OUTPUT) {
-      const output = `hash=${result.hash}\nsuccess=true`;
-      require('node:fs').writeFileSync(process.env.GITHUB_OUTPUT, output + '\n');
+      appendGithubOutput(process.env.GITHUB_OUTPUT, {
+        hash: result.hash,
+        success: 'true',
+      });
     }
   } else {
     console.error(`❌ ${result.message}`);
 
     if (process.env.GITHUB_OUTPUT) {
-      const output = `success=false\nmessage=${result.message}`;
-      require('node:fs').writeFileSync(process.env.GITHUB_OUTPUT, output + '\n');
+      const safeMessage = result.message.replace(/[\r\n\x00]+/g, ' ').trim();
+      appendGithubOutput(process.env.GITHUB_OUTPUT, {
+        success: 'false',
+        message: safeMessage,
+      });
     }
 
     process.exit(1);
   }
 }
 
-main().catch(error => {
-  console.error(`Fatal error: ${error.message}`);
-  process.exit(1);
-});
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error(`Fatal error: ${error.message}`);
+    process.exit(1);
+  });
+}
