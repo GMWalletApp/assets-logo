@@ -20,6 +20,9 @@
   "blockchains": {
     "base": {
       "logo": "36139c4c6efbc9c4.png"
+    },
+    "binance": {
+      "0x3543d33d0e626bfafcb8c9392105c20e1b227b51": "f6d90f21da8f4439.png"
     }
   }
 }
